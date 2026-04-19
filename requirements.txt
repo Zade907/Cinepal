@@ -1,0 +1,6 @@
+streamlit
+python-dotenv
+gTTS
+SpeechRecognition
+pandas
+scikit-learn
