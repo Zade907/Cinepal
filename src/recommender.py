@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 
 import pandas as pd
 
@@ -42,9 +43,9 @@ class MovieRecommender:
         dataframe = cls._normalize_dataframe(dataframe)
 
         dataframe = dataframe.copy()
-        dataframe["title"] = dataframe["title"].astype(str)
-        dataframe["genre"] = dataframe["genre"].astype(str)
-        dataframe["keywords"] = dataframe["keywords"].astype(str)
+        dataframe["title"] = dataframe["title"].fillna("").astype(str).str.strip()
+        dataframe["genre"] = dataframe["genre"].fillna("Unknown").astype(str).str.strip()
+        dataframe["keywords"] = dataframe["keywords"].fillna("").astype(str).str.strip()
         dataframe["rating"] = pd.to_numeric(dataframe["rating"], errors="coerce").fillna(0.0)
         dataframe["features"] = (
             dataframe["title"].str.lower() + " "
@@ -110,7 +111,7 @@ class MovieRecommender:
             if similar:
                 return similar
 
-        ranked = candidates.sort_values(by=["rating", "title"], ascending=[False, True])
+        ranked = self._rank_candidates(candidates, preferences)
         return ranked.head(limit)["title"].tolist()
 
     def recommend_frame(
@@ -121,8 +122,8 @@ class MovieRecommender:
         candidates = self._apply_filters(preferences)
         if candidates.empty:
             candidates = self.dataframe.copy()
-        ranked = candidates.sort_values(by=["rating", "title"], ascending=[False, True])
-        overall_ranked = self.dataframe.sort_values(by=["rating", "title"], ascending=[False, True])
+        ranked = self._rank_candidates(candidates, preferences)
+        overall_ranked = self._rank_candidates(self.dataframe, preferences)
 
         if preferences.reference_movie and preferences.reference_movie in self.dataframe["title"].values:
             similar = self._recommend_similar_to_reference(preferences.reference_movie, candidates, limit)
@@ -145,13 +146,50 @@ class MovieRecommender:
         filtered = self.dataframe.copy()
 
         if preferences.genres:
-            genre_pattern = "|".join(preferences.genres)
+            genre_pattern = "|".join(re.escape(genre) for genre in preferences.genres)
             filtered = filtered[filtered["genre"].str.contains(genre_pattern, case=False, na=False, regex=True)]
 
         if preferences.mood:
             filtered = filtered[filtered["features"].str.contains(preferences.mood, case=False, na=False)]
 
         return filtered
+
+    def _rank_candidates(self, candidates: pd.DataFrame, preferences: Preferences) -> pd.DataFrame:
+        ranked = candidates.copy()
+        query = self._build_query_text(preferences)
+        ranked["_relevance"] = self._compute_relevance_scores(ranked, query)
+        ranked = ranked.sort_values(by=["_relevance", "rating", "title"], ascending=[False, False, True])
+        return ranked.drop(columns=["_relevance"], errors="ignore")
+
+    @staticmethod
+    def _build_query_text(preferences: Preferences) -> str:
+        parts = [preferences.raw_text or ""]
+        if preferences.genres:
+            parts.append(" ".join(preferences.genres))
+        if preferences.mood:
+            parts.append(preferences.mood)
+        return " ".join(part.strip() for part in parts if part and part.strip()).lower().strip()
+
+    @staticmethod
+    def _compute_relevance_scores(candidates: pd.DataFrame, query: str) -> pd.Series:
+        if not query:
+            return pd.Series(0.0, index=candidates.index)
+
+        if CountVectorizer is not None and cosine_similarity is not None:
+            vectorizer = CountVectorizer(stop_words="english")
+            matrix = vectorizer.fit_transform([query] + candidates["features"].tolist())
+            scores = cosine_similarity(matrix[0:1], matrix[1:]).flatten()
+            return pd.Series(scores, index=candidates.index)
+
+        terms = [term for term in re.findall(r"\w+", query) if len(term) > 2]
+        if not terms:
+            return pd.Series(0.0, index=candidates.index)
+
+        score = pd.Series(0.0, index=candidates.index)
+        feature_text = candidates["features"].fillna("")
+        for term in terms:
+            score += feature_text.str.contains(term, case=False, na=False, regex=False).astype(float)
+        return score
 
     def _recommend_similar_to_reference(
         self,
